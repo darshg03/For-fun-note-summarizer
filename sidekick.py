@@ -16,6 +16,8 @@ from youtube_transcript_api import YouTubeTranscriptApi
 
 PORT = 8765
 LATEST_HTML = "<h2>No notes extracted yet—click the purple dot on YouTube first!</h2>"
+CURRENT_VIDEO = {"title": "", "transcript": "", "notes": ""}
+VIDEO_CHAT_HISTORY = []
 
 print("Loading local Llama 3.2 model onto Mac GPU...")
 MODEL_PATH = hf_hub_download(
@@ -69,7 +71,7 @@ def ocr_frame(bgr_img) -> str:
             print(lines.joined(separator: " | "))
         }}
         '''
-        return subprocess.check_output(["swift", "-e", swift_code], text=True, timeout=6).strip()
+        return subprocess.check_output(["swift", "-e", swift_code], text=True, timeout=8).strip()
     except Exception:
         return ""
     finally:
@@ -77,29 +79,36 @@ def ocr_frame(bgr_img) -> str:
             os.remove(tmp.name)
 
 
-def explain_single_diagram(slide_text: str, spoken_context: str, ts: str) -> str:
-    """Asks Llama 3.2 to explain one specific diagram clearly in 2-3 short sentences."""
+def explain_single_diagram(slide_text: str, spoken_context: str, ts: str, idx: int) -> tuple[str, str]:
+    """Generates both a clean 3-5 word diagram title and a 2-3 sentence explanation."""
     try:
         out = llm.create_chat_completion(
             messages=[
                 {
                     "role": "system",
                     "content": (
-                        "You are a clear, concise tutor explaining a single diagram from an educational video. "
-                        "Using the text shown on the slide and what the speaker said at that moment, explain what this diagram shows and why it matters in 2-3 short, plain sentences."
+                        "You explain a single diagram from an educational video.\n"
+                        "Output in this exact format:\n"
+                        "TITLE: <3 to 5 word title for this diagram>\n"
+                        "EXPLANATION: <2 to 3 clear, accurate sentences explaining what the diagram shows using both the slide text and speaker context>"
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"Timestamp: [{ts}]\nText on Diagram Slide: {slide_text or '(Visual diagram)'}\nSpeaker Explanation: {spoken_context}",
+                    "content": f"Timestamp: [{ts}]\nSlide Text: {slide_text or '(Visual diagram)'}\nSpoken Context: {spoken_context}",
                 },
             ],
             temperature=0.2,
-            max_tokens=140,
+            max_tokens=160,
         )
-        return out["choices"][0]["message"]["content"].strip()
+        raw = out["choices"][0]["message"]["content"].strip()
+        title_m = re.search(r"TITLE:\s*(.+)", raw)
+        exp_m = re.search(r"EXPLANATION:\s*(.+)", raw, flags=re.DOTALL)
+        title = title_m.group(1).strip() if title_m else f"Visual Concept #{idx}"
+        exp = exp_m.group(1).strip() if exp_m else raw
+        return title[:60], exp
     except Exception:
-        return spoken_context
+        return f"Visual Concept #{idx}", spoken_context
 
 
 def skin_ratio_of(bgr_img) -> float:
@@ -111,7 +120,6 @@ def skin_ratio_of(bgr_img) -> float:
 
 
 def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> list[dict]:
-    """Filters real diagrams, auto-crops split-screens, and generates a tailored explanation for each one."""
     if not snapshots:
         return []
 
@@ -183,7 +191,6 @@ def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> li
     top = scored_frames[:6]
     top.sort(key=lambda x: x["seconds"])
 
-    # Now generate a dedicated title + explanation for each kept diagram one by one
     explained = []
     for idx, item in enumerate(top, start=1):
         sec = item["seconds"]
@@ -194,17 +201,50 @@ def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> li
             for e in transcript_entries
             if abs(e.start - sec) <= 10
         )
-        title_snippet = (slide_text.split("|")[0].strip() if slide_text else "") or f"Diagram #{idx}"
-        explanation = explain_single_diagram(slide_text, spoken, ts)
+        title, explanation = explain_single_diagram(slide_text, spoken, ts, idx)
         explained.append({
             "num": idx,
             "seconds": sec,
-            "title": title_snippet[:65],
+            "title": title,
             "image": item["image"],
             "explanation": explanation,
         })
 
     return explained
+
+
+def answer_video_question(question: str) -> str:
+    """Answers follow-up questions using BOTH the video transcript/notes AND Llama 3.2's own knowledge."""
+    global VIDEO_CHAT_HISTORY
+    if question.strip().lower() == "__reset__":
+        VIDEO_CHAT_HISTORY = []
+        return "Started a new chat about this video!"
+
+    system_prompt = (
+        f"You are Sidekick, a smart study tutor helping the user understand the YouTube video: \"{CURRENT_VIDEO['title']}\".\n"
+        "HOW TO ANSWER:\n"
+        "1. Combine information from the video transcript & notes below WITH your own general knowledge (physics, math, coding, science, history) to give complete, accurate answers.\n"
+        "2. Reference timestamps like [00:40] when pointing to something explained in the video, and expand with deeper examples or intuition when helpful.\n"
+        "3. Keep explanations clear, structured, and easy to follow.\n\n"
+        f"--- VIDEO NOTES ---\n{CURRENT_VIDEO['notes'][:3500]}\n\n"
+        f"--- VIDEO TRANSCRIPT ---\n{CURRENT_VIDEO['transcript'][:6500]}"
+    )
+
+    VIDEO_CHAT_HISTORY.append({"role": "user", "content": question})
+    VIDEO_CHAT_HISTORY = VIDEO_CHAT_HISTORY[-8:]
+
+    try:
+        out = llm.create_chat_completion(
+            messages=[{"role": "system", "content": system_prompt}] + VIDEO_CHAT_HISTORY,
+            temperature=0.3,
+            max_tokens=420,
+        )
+        reply = out["choices"][0]["message"]["content"].strip()
+        VIDEO_CHAT_HISTORY.append({"role": "assistant", "content": reply})
+        return reply
+    except Exception as e:
+        print("Chat error:", e)
+        return "Sorry, I hit a snag answering that—try asking again."
 
 
 def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams: list[dict]) -> str:
@@ -236,26 +276,79 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
   <meta charset="utf-8" />
   <title>{safe_title} - Sidekick Notes</title>
   <style>
-    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f0f12; color: #f4f4f5; max-width: 880px; margin: 32px auto; padding: 0 20px; line-height: 1.6; }}
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #141416; color: #f4f4f5; max-width: 880px; margin: 32px auto 190px auto; padding: 0 20px; line-height: 1.6; }}
     .bar {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #27272a; padding-bottom: 14px; margin-bottom: 20px; }}
-    h1 {{ font-size: 20px; margin: 0; color: #a5b4fc; }}
-    h2 {{ font-size: 17px; margin-top: 28px; color: #a5b4fc; }}
-    button {{ background: #6366f1; color: white; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }}
-    .notes {{ background: #18181b; border: 1px solid #27272a; border-radius: 12px; padding: 20px; white-space: pre-wrap; font-size: 14px; }}
+    h1 {{ font-size: 20px; margin: 0; color: #e4e4e7; }}
+    h2 {{ font-size: 17px; margin-top: 28px; color: #d97757; }}
+    .copy-btn {{ background: #27272a; color: #e4e4e7; border: 1px solid #3f3f46; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }}
+    .notes {{ background: #1c1c1f; border: 1px solid #2c2c30; border-radius: 14px; padding: 20px; white-space: pre-wrap; font-size: 14px; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 18px; margin-top: 12px; }}
-    .card {{ background: #18181b; border: 1px solid #27272a; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
-    .cap {{ font-size: 14px; font-weight: 700; color: #c7d2fe; }}
-    img {{ width: 100%; border-radius: 6px; border: 1px solid #27272a; }}
-    .exp {{ font-size: 13px; color: #e4e4e7; background: #09090b; padding: 10px 12px; border-radius: 8px; border-left: 3px solid #6366f1; }}
+    .card {{ background: #1c1c1f; border: 1px solid #2c2c30; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
+    .cap {{ font-size: 14px; font-weight: 700; color: #f4f4f5; }}
+    img {{ width: 100%; border-radius: 8px; border: 1px solid #2c2c30; }}
+    .exp {{ font-size: 13px; color: #d4d4d8; background: #141416; padding: 10px 12px; border-radius: 8px; border-left: 3px solid #d97757; }}
+
+    /* Floating Prompt Dock at Bottom */
+    .dock-wrap {{
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+      width: min(840px, calc(100% - 32px)); z-index: 999;
+      background: #1f1f23; border: 1px solid #34343a; border-radius: 16px;
+      box-shadow: 0 12px 36px rgba(0,0,0,0.55); padding: 12px 14px;
+    }}
+    #chat-thread {{
+      max-height: 240px; overflow-y: auto; display: none; flex-direction: column;
+      gap: 10px; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid #2c2c30;
+    }}
+    .msg-u {{ align-self: flex-end; background: #2c2c32; color: #f4f4f5; padding: 8px 12px; border-radius: 12px; font-size: 13px; max-width: 80%; }}
+    .msg-a {{ align-self: flex-start; background: #161619; color: #e4e4e7; padding: 10px 13px; border-radius: 12px; font-size: 13px; max-width: 92%; white-space: pre-wrap; border-left: 3px solid #d97757; }}
+    .input-row {{ display: flex; align-items: center; gap: 10px; }}
+    .spark {{ color: #d97757; font-size: 20px; font-weight: bold; user-select: none; }}
+    #q {{
+      flex: 1; background: transparent; border: none; outline: none; color: #f4f4f5;
+      font-size: 15px; font-family: inherit;
+    }}
+    .new-chat {{
+      background: transparent; border: none; color: #a1a1aa; font-size: 13px;
+      cursor: pointer; padding: 6px 8px; border-radius: 8px;
+    }}
+    .new-chat:hover {{ background: #2c2c30; color: #f4f4f5; }}
+    .send-btn {{
+      background: #d97757; color: #fff; border: none; border-radius: 10px;
+      width: 34px; height: 34px; font-size: 16px; font-weight: bold; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+    }}
+    .send-btn:hover {{ background: #e08668; }}
+    .chips {{ display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }}
+    .chip {{
+      background: #27272b; color: #d4d4d8; border: 1px solid #38383f; border-radius: 8px;
+      padding: 4px 10px; font-size: 12px; cursor: pointer;
+    }}
+    .chip:hover {{ border-color: #d97757; color: #fff; }}
   </style>
 </head>
 <body>
   <div class="bar">
     <h1>{safe_title}</h1>
-    <button id="cp">Copy All Notes</button>
+    <button class="copy-btn" id="cp">Copy All Notes</button>
   </div>
   <div class="notes" id="txt">{safe_notes}</div>
   {diags_html}
+
+  <div class="dock-wrap">
+    <div id="chat-thread"></div>
+    <div class="input-row">
+      <span class="spark">✳</span>
+      <input id="q" placeholder="Ask anything about this video or topic..." />
+      <button class="new-chat" id="reset">New Chat ⌄</button>
+      <button class="send-btn" id="send">↑</button>
+    </div>
+    <div class="chips">
+      <button class="chip" data-p="Quiz me with 3 practice questions based on this video">Quiz me on this video</button>
+      <button class="chip" data-p="Give me a real-world example of the main concept in this video">Real-world example</button>
+      <button class="chip" data-p="Explain the hardest formula or diagram from this video simply">Explain simply</button>
+    </div>
+  </div>
+
   <script>
     document.getElementById("cp").onclick = () => {{
       const notes = document.getElementById("txt").innerText;
@@ -264,13 +357,62 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
       document.getElementById("cp").textContent = "Copied!";
       setTimeout(() => document.getElementById("cp").textContent = "Copy All Notes", 1500);
     }};
+
+    const thread = document.getElementById("chat-thread");
+    const input = document.getElementById("q");
+
+    async function askVideo(customText) {{
+      const text = (customText || input.value).trim();
+      if (!text) return;
+      input.value = "";
+      thread.style.display = "flex";
+
+      const uDiv = document.createElement("div");
+      uDiv.className = "msg-u";
+      uDiv.textContent = text;
+      thread.appendChild(uDiv);
+
+      const aDiv = document.createElement("div");
+      aDiv.className = "msg-a";
+      aDiv.textContent = "Thinking...";
+      thread.appendChild(aDiv);
+      thread.scrollTop = thread.scrollHeight;
+
+      try {{
+        const res = await fetch("/chat", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ question: text }})
+        }});
+        const data = await res.json();
+        aDiv.textContent = data.reply;
+      }} catch (err) {{
+        aDiv.textContent = "Error talking to Sidekick server.";
+      }}
+      thread.scrollTop = thread.scrollHeight;
+    }}
+
+    document.getElementById("send").onclick = () => askVideo();
+    input.onkeydown = (e) => {{ if (e.key === "Enter") askVideo(); }};
+    document.querySelectorAll(".chip").forEach(btn => {{
+      btn.onclick = () => askVideo(btn.dataset.p);
+    }});
+    document.getElementById("reset").onclick = async () => {{
+      thread.innerHTML = "";
+      thread.style.display = "none";
+      await fetch("/chat", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ question: "__reset__" }})
+      }});
+    }};
   </script>
 </body>
 </html>"""
 
 
 def process_video(video_url: str, video_title: str, snapshots: list[dict]):
-    global LATEST_HTML
+    global LATEST_HTML, CURRENT_VIDEO, VIDEO_CHAT_HISTORY
     vid_id = extract_youtube_id(video_url)
     if not vid_id:
         return False
@@ -303,6 +445,10 @@ def process_video(video_url: str, video_title: str, snapshots: list[dict]):
     )
     notes_text = out["choices"][0]["message"]["content"].strip()
 
+    # Save full video context for the interactive follow-up chat dock
+    CURRENT_VIDEO = {"title": video_title, "transcript": transcript, "notes": notes_text}
+    VIDEO_CHAT_HISTORY = []
+
     explained_diagrams = filter_and_explain_diagrams(snapshots, entries)
     watch_url = urllib.parse.urlunparse(("https", "youtube.com", "/watch", "", f"v={vid_id}", ""))
     LATEST_HTML = build_notes_page(video_title, watch_url, notes_text, explained_diagrams)
@@ -327,9 +473,10 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(LATEST_HTML.encode("utf-8"))
 
     def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+
         if self.path == "/trigger":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
             process_video(
                 body.get("url", ""),
                 body.get("title", "YouTube Notes"),
@@ -341,10 +488,17 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"ok")
 
+        elif self.path == "/chat":
+            reply = answer_video_question(body.get("question", ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"reply": reply}).encode("utf-8"))
+
     def log_message(self, format, *args):
         pass
 
 
-print(f"Sidekick Diagram-by-Diagram Explainer running on port {PORT}...")
+print(f"Sidekick Notes + Diagrams + Interactive Video Chat running on port {PORT}...")
 with socketserver.TCPServer(("", PORT), SidekickHandler) as httpd:
     httpd.serve_forever()
