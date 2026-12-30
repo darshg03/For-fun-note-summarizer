@@ -1,15 +1,13 @@
 import base64
 import html as html_lib
 import http.server
-import os
+import json
 import re
-import shutil
 import socketserver
 import subprocess
-import sys
-import tempfile
 import urllib.parse
 import cv2
+import numpy as np
 from huggingface_hub import hf_hub_download
 from llama_cpp import Llama
 from youtube_transcript_api import YouTubeTranscriptApi
@@ -41,65 +39,94 @@ def fmt_ts(seconds: float) -> str:
     return f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"
 
 
-def get_transcript(video_id: str, max_chars: int = 14000) -> str:
+def get_transcript_entries(video_id: str):
     try:
-        entries = YouTubeTranscriptApi().fetch(video_id)
-        lines, total = [], 0
-        for e in entries:
-            line = f"[{fmt_ts(e.start)}] {e.text.replace(chr(10), ' ').strip()}"
-            lines.append(line)
-            total += len(line)
-            if total >= max_chars:
-                break
-        return "\n".join(lines)
+        return list(YouTubeTranscriptApi().fetch(video_id))
     except Exception as e:
         print("Transcript error:", e)
-        return ""
-
-
-def grab_video_frames(watch_url: str, timestamps_sec: list[int]) -> list[str]:
-    """Uses your .venv's yt-dlp directly + OpenCV to capture exact video frames."""
-    if not timestamps_sec:
         return []
-    tmp_dir = tempfile.mkdtemp()
-    vid_path = os.path.join(tmp_dir, "video.mp4")
-    images = []
-    try:
-        res = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "yt_dlp",
-                "-f",
-                "18/best[ext=mp4][height<=480]/worst[ext=mp4]",
-                "-o",
-                vid_path,
-                watch_url,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if not os.path.exists(vid_path):
-            print("yt-dlp error:", res.stderr[-300:])
-            return []
 
-        cap = cv2.VideoCapture(vid_path)
-        for sec in timestamps_sec[:4]:
-            cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
-            ok, frame = cap.read()
-            if ok:
-                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                b64 = base64.b64encode(buf).decode("utf-8")
-                images.append(f"data:image/jpeg;base64,{b64}")
-            else:
-                images.append("")
-        cap.release()
-    except Exception as e:
-        print("Frame grab error:", e)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    return images
+
+def is_presenter_frame(frame) -> bool:
+    """Detects if a human presenter is dominating the frame via HSV skin-tone ratio."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    lower_skin = np.array([0, 25, 60], dtype=np.uint8)
+    upper_skin = np.array([22, 180, 255], dtype=np.uint8)
+    skin_mask = cv2.inRange(hsv, lower_skin, upper_skin)
+    skin_ratio = float(np.mean(skin_mask > 0))
+    return skin_ratio > 0.085
+
+
+def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict]:
+    """Discards talking-head frames and duplicate slides; ranks true diagrams by visual structure."""
+    if not snapshots:
+        return []
+
+    scored_frames = []
+    kept_grays = []
+
+    for s in snapshots:
+        img_url = s.get("image", "")
+        if "," not in img_url:
+            continue
+        try:
+            raw = base64.b64decode(img_url.split(",", 1)[1])
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                continue
+
+            # 1. Reject presenter / talking-head shots
+            if is_presenter_frame(frame):
+                continue
+
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+            # 2. Reject duplicate or near-identical slides
+            is_dup = False
+            for prev in kept_grays:
+                if np.mean(cv2.absdiff(gray, prev)) < 11.0:
+                    is_dup = True
+                    break
+            if is_dup:
+                continue
+
+            # 3. Measure crisp diagram lines & text structure (Canny edges + Laplacian sharpness)
+            edges = cv2.Canny(gray, 80, 180)
+            edge_density = float(np.mean(edges > 0))
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+            if edge_density < 0.015 or edge_density > 0.26 or sharpness < 90:
+                continue
+
+            # Bonus score for clean uniform slide backgrounds (whiteboards, dark slides, vector diagrams)
+            hist = cv2.calcHist([gray], [0], None, [32], [0, 256])
+            bg_uniformity = float(np.max(hist) / gray.size)
+            total_score = (edge_density * 100.0) + (bg_uniformity * 25.0)
+
+            kept_grays.append(gray)
+            sec = int(s.get("seconds", 0))
+
+            nearby_words = [
+                e.text.replace("\n", " ").strip()
+                for e in transcript_entries
+                if abs(e.start - sec) <= 6
+            ]
+            context_line = " ".join(nearby_words)[:110] or f"Diagram at {fmt_ts(sec)}"
+
+            scored_frames.append({
+                "score": total_score,
+                "seconds": sec,
+                "image": img_url,
+                "label": context_line,
+            })
+        except Exception:
+            continue
+
+    scored_frames.sort(key=lambda x: x["score"], reverse=True)
+    top = scored_frames[:6]
+    top.sort(key=lambda x: x["seconds"])
+    return top
 
 
 def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams: list[dict]) -> str:
@@ -107,20 +134,17 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
     safe_notes = html_lib.escape(notes_text)
     diag_blocks = []
     for d in diagrams:
-        cap = html_lib.escape(f"[{d['timestamp']}] {d['label']}")
-        jump_url = f"{watch_url}&t={d['seconds']}s"
-        img_tag = (
-            f'<img src="{d["image"]}" />'
-            if d.get("image")
-            else '<div style="font-size:12px;color:#a1a1aa;margin-top:6px;">(Frame preview unavailable—click timestamp above to jump directly to this visual)</div>'
-        )
+        sec = int(d.get("seconds", 0))
+        ts = fmt_ts(sec)
+        label = html_lib.escape(d.get("label") or f"Diagram at {ts}")
+        jump_url = f"{watch_url}&t={sec}s"
         diag_blocks.append(
-            f'<div class="card"><div class="cap"><a href="{jump_url}" target="_blank" style="color:#a5b4fc;text-decoration:none;">{cap} ↗</a></div>{img_tag}</div>'
+            f'<div class="card"><div class="cap"><a href="{jump_url}" target="_blank" style="color:#a5b4fc;text-decoration:none;">[{ts}] {label} ↗</a></div><img src="{d["image"]}" /></div>'
         )
     diags_html = (
-        f'<h2>Key Visuals & Diagram Moments</h2><div class="grid">{"".join(diag_blocks)}</div>'
+        f'<h2>Extracted Diagrams & Visuals ({len(diag_blocks)})</h2><div class="grid">{"".join(diag_blocks)}</div>'
         if diag_blocks
-        else ""
+        else '<h2>Extracted Diagrams & Visuals</h2><p style="color:#a1a1aa;font-size:13px;">No clean diagram slides were detected in the recorded frames.</p>'
     )
 
     return f"""<!DOCTYPE html>
@@ -159,17 +183,25 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
 </html>"""
 
 
-def process_video(video_url: str, video_title: str):
+def process_video(video_url: str, video_title: str, snapshots: list[dict]):
     global LATEST_HTML
     vid_id = extract_youtube_id(video_url)
     if not vid_id:
-        return False, "Not a YouTube video URL."
+        return False
 
-    transcript = get_transcript(vid_id)
-    if not transcript:
-        return False, "No captions/subtitles found on this video."
+    entries = get_transcript_entries(vid_id)
+    if not entries:
+        return False
 
-    # 1. Extract ALL important key points
+    lines, total = [], 0
+    for e in entries:
+        line = f"[{fmt_ts(e.start)}] {e.text.replace(chr(10), ' ').strip()}"
+        lines.append(line)
+        total += len(line)
+        if total >= 14000:
+            break
+    transcript = "\n".join(lines)
+
     sys_prompt = (
         "You are an exhaustive study note extractor. Do NOT write a short summary.\n"
         "Extract EVERY important fact, concept, formula, step, rule, and example from the transcript.\n"
@@ -185,73 +217,49 @@ def process_video(video_url: str, video_title: str):
     )
     notes_text = out["choices"][0]["message"]["content"].strip()
 
-    # 2. Pick 4 important timestamps where key visual concepts, diagrams, or examples appear
-    diag_out = llm.create_chat_completion(
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Pick 4 important timestamps from the transcript where the main visual concepts, diagrams, or examples are shown.\n"
-                    "You MUST output 4 lines in this exact format (one per line, no extra text):\n"
-                    "MM:SS | Short title of visual/concept"
-                ),
-            },
-            {"role": "user", "content": transcript[:10000]},
-        ],
-        temperature=0.1,
-        max_tokens=160,
-    )
-    raw_diags = diag_out["choices"][0]["message"]["content"].strip()
-
-    parsed_diags, seconds_list = [], []
-    for line in raw_diags.splitlines():
-        m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*\|\s*(.+)$", line)
-        if m:
-            mins, secs, label = int(m.group(1)), int(m.group(2)), m.group(3).strip()
-            total_sec = mins * 60 + secs
-            seconds_list.append(total_sec)
-            parsed_diags.append(
-                {"timestamp": f"{mins:02d}:{secs:02d}", "seconds": total_sec, "label": label, "image": ""}
-            )
-
-    # 3. Grab actual video frames using the guaranteed-valid watch URL
+    real_diagrams = filter_real_diagrams(snapshots, entries)
     watch_url = urllib.parse.urlunparse(("https", "youtube.com", "/watch", "", f"v={vid_id}", ""))
-    frames = grab_video_frames(watch_url, seconds_list)
-    for i, img_data in enumerate(frames):
-        if i < len(parsed_diags):
-            parsed_diags[i]["image"] = img_data
+    LATEST_HTML = build_notes_page(video_title, watch_url, notes_text, real_diagrams)
 
-    LATEST_HTML = build_notes_page(video_title, watch_url, notes_text, parsed_diags)
-
-    # 4. Open the finished notes page in a BACKGROUND Chrome tab (-g keeps YouTube focused!)
+    # Open finished notes + sorted diagrams in a BACKGROUND Chrome tab (-g keeps YouTube focused)
     subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
-    return True, "Notes opened in background tab!"
+    return True
 
 
 class SidekickHandler(http.server.BaseHTTPRequestHandler):
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
     def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/view":
+        if self.path.startswith("/view"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(LATEST_HTML.encode("utf-8"))
-        elif parsed.path == "/trigger":
-            qs = urllib.parse.parse_qs(parsed.query)
-            vid_url = qs.get("url", [""])[0]
-            vid_title = qs.get("title", ["YouTube Notes"])[0]
-            process_video(vid_url, vid_title)
-            gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+
+    def do_POST(self):
+        if self.path == "/trigger":
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            process_video(
+                body.get("url", ""),
+                body.get("title", "YouTube Notes"),
+                body.get("snapshots", []),
+            )
             self.send_response(200)
-            self.send_header("Content-Type", "image/gif")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            self.wfile.write(gif)
+            self.wfile.write(b"ok")
 
     def log_message(self, format, *args):
         pass
 
 
-print(f"Sidekick Silent YouTube Dot Engine running on port {PORT}...")
+print(f"Sidekick Smart Diagram + Notes Engine running on port {PORT}...")
 with socketserver.TCPServer(("", PORT), SidekickHandler) as httpd:
     httpd.serve_forever()
