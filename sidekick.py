@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import traceback
 import urllib.parse
+import urllib.request
 import cv2
 import numpy as np
 from huggingface_hub import hf_hub_download
@@ -19,7 +20,7 @@ PORT = 8765
 NOTES_ROOT = os.path.expanduser("~/Documents/Sidekick Notes")
 os.makedirs(NOTES_ROOT, exist_ok=True)
 
-LATEST_HTML = "<h2>No notes extracted yet—click the purple dot on YouTube first!</h2>"
+LATEST_HTML = "<h2>No notes extracted yet—click the purple dot on YouTube or any article first!</h2>"
 CURRENT_VIDEO = {"title": "", "transcript": "", "notes": "", "notes_html": "", "diagrams": []}
 VIDEO_CHAT_HISTORY = []
 SAVE_DRAFT = None
@@ -31,11 +32,9 @@ MODEL_PATH = hf_hub_download(
 )
 llm = Llama(model_path=MODEL_PATH, n_ctx=8192, n_gpu_layers=-1, verbose=False)
 
-
 def sanitize_name(name: str, fallback: str) -> str:
     clean = re.sub(r'[\\/*?:"<>|]', "", name).strip(" .")
     return clean[:80] if clean else fallback
-
 
 def parse_user_intent(user_text: str) -> dict:
     """Uses Llama 3.2 to classify ANY phrasing into 'save' vs 'chat' and extract folder/file/content."""
@@ -76,7 +75,6 @@ def parse_user_intent(user_text: str) -> dict:
         pass
     return {"intent": "chat", "folder": None, "file": None, "content": None}
 
-
 def extract_clean_label(user_sentence: str, label_type: str) -> str:
     """Extracts just the clean folder or file name when answering a follow-up question."""
     try:
@@ -100,7 +98,6 @@ def extract_clean_label(user_sentence: str, label_type: str) -> str:
     except Exception:
         return user_sentence.strip(" .\"'")
 
-
 def resolve_contents(content_instruction: str) -> tuple[str, str]:
     """Interprets any phrasing for what goes inside the file (whole tab, only notes, only diagrams, or custom text)."""
     low = content_instruction.strip().lower()
@@ -108,10 +105,11 @@ def resolve_contents(content_instruction: str) -> tuple[str, str]:
 
     diag_parts = []
     for d in CURRENT_VIDEO.get("diagrams", []):
-        ts = fmt_ts(int(d.get("seconds", 0)))
+        sec = int(d.get("seconds", 0))
+        prefix = f"[{fmt_ts(sec)}] " if sec > 0 else ""
         diag_parts.append(
             f'<div class="card">'
-            f'<h3>Diagram {d["num"]} [{ts}] — {html_lib.escape(d["title"])}</h3>'
+            f'<h3>Diagram {d["num"]} {prefix}— {html_lib.escape(d["title"])}</h3>'
             f'<img src="{d["image"]}" />'
             f'<div class="exp">{html_lib.escape(d["explanation"])}</div>'
             f'</div>'
@@ -135,7 +133,6 @@ def resolve_contents(content_instruction: str) -> tuple[str, str]:
 
     escaped = html_lib.escape(content_instruction.strip()).replace("\n", "<br/>")
     return f"<p>{escaped}</p>", ".html"
-
 
 def save_custom_file(folder_name: str, file_name: str, content_instruction: str) -> str:
     folder_clean = (folder_name or "").strip(" .!\"'")
@@ -184,8 +181,12 @@ def save_custom_file(folder_name: str, file_name: str, content_instruction: str)
 
     return f"Created '{safe_file}' inside {folder_label} with all your requested contents!"
 
-
 def extract_youtube_id(url: str):
+    """Only extracts a video ID if the URL actually belongs to youtube.com or youtu.be."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.lower()
+    if "youtube.com" not in host and "youtu.be" not in host:
+        return None
     for p in (
         r"(?:v=|\/)([0-9A-Za-z_-]{11}).*",
         r"youtu\.be\/([0-9A-Za-z_-]{11})",
@@ -196,10 +197,8 @@ def extract_youtube_id(url: str):
             return m.group(1)
     return None
 
-
 def fmt_ts(seconds: float) -> str:
     return f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"
-
 
 def get_transcript_entries(video_id: str):
     try:
@@ -207,7 +206,6 @@ def get_transcript_entries(video_id: str):
     except Exception as e:
         print("Transcript error:", e)
         return []
-
 
 def format_notes_html(raw_md: str) -> str:
     lines = raw_md.splitlines()
@@ -247,7 +245,6 @@ def format_notes_html(raw_md: str) -> str:
         html_parts.append("</ul>")
     return "\n".join(html_parts)
 
-
 def ocr_frame(bgr_img) -> str:
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
     try:
@@ -274,7 +271,6 @@ def ocr_frame(bgr_img) -> str:
         if os.path.exists(tmp.name):
             os.remove(tmp.name)
 
-
 def explain_single_diagram(slide_text: str, spoken_context: str, ts: str, idx: int) -> tuple[str, str]:
     try:
         out = llm.create_chat_completion(
@@ -282,15 +278,15 @@ def explain_single_diagram(slide_text: str, spoken_context: str, ts: str, idx: i
                 {
                     "role": "system",
                     "content": (
-                        "You explain a single diagram from an educational video.\n"
+                        "You explain a single diagram or visual from a video or article.\n"
                         "Output in this exact format:\n"
                         "TITLE: <3 to 5 word title for this diagram>\n"
-                        "EXPLANATION: <2 to 3 clear, accurate sentences explaining what the diagram shows using both the slide text and speaker context>"
+                        "EXPLANATION: <2 to 3 clear, accurate sentences explaining what the diagram shows using both the slide/caption text and surrounding context>"
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"Timestamp: [{ts}]\nSlide Text: {slide_text or '(Visual diagram)'}\nSpoken Context: {spoken_context}",
+                    "content": f"Reference: [{ts}]\nSlide/Image Text: {slide_text or '(Visual diagram)'}\nSurrounding Context: {spoken_context}",
                 },
             ],
             temperature=0.2,
@@ -303,8 +299,7 @@ def explain_single_diagram(slide_text: str, spoken_context: str, ts: str, idx: i
         exp = exp_m.group(1).strip() if exp_m else raw
         return title[:60], exp
     except Exception:
-        return f"Visual Concept #{idx}", spoken_context
-
+        return f"Visual Concept #{idx}", spoken_context[:240]
 
 def skin_ratio_of(bgr_img) -> float:
     hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
@@ -312,7 +307,6 @@ def skin_ratio_of(bgr_img) -> float:
     upper_skin = np.array([24, 185, 255], dtype=np.uint8)
     mask = cv2.inRange(hsv, lower_skin, upper_skin)
     return float(np.mean(mask > 0))
-
 
 def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> list[dict]:
     if not snapshots:
@@ -410,6 +404,46 @@ def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> li
 
     return explained
 
+def explain_article_images(image_urls: list[str], article_text: str) -> list[dict]:
+    """Downloads key diagrams/figures from an article page and explains each one."""
+    explained = []
+    idx = 1
+    seen = set()
+    for url in image_urls[:12]:
+        if not url or url in seen or not url.startswith("http"):
+            continue
+        seen.add(url)
+        if any(ext in url.lower() for ext in (".svg", ".gif", "logo", "avatar", "icon", "badge", "button")):
+            continue
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=5) as res:
+                raw = res.read()
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                continue
+            h, w = frame.shape[:2]
+            if w < 220 or h < 140:
+                continue
+
+            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            data_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
+            slide_text = ocr_frame(frame)
+            title, exp = explain_single_diagram(slide_text, article_text[:1800], f"Fig {idx}", idx)
+            explained.append({
+                "num": idx,
+                "seconds": 0,
+                "title": title,
+                "image": data_url,
+                "explanation": exp,
+            })
+            idx += 1
+            if idx > 4:
+                break
+        except Exception:
+            continue
+    return explained
 
 def answer_video_question(question: str) -> str:
     global VIDEO_CHAT_HISTORY, SAVE_DRAFT
@@ -419,13 +453,12 @@ def answer_video_question(question: str) -> str:
     if low == "__reset__":
         VIDEO_CHAT_HISTORY = []
         SAVE_DRAFT = None
-        return "Started a new chat about this video!"
+        return "Started a new chat!"
 
     if low in ("cancel", "nevermind", "stop", "abort") and SAVE_DRAFT:
         SAVE_DRAFT = None
         return "Cancelled file creation."
 
-    # 1. If already in a multi-step file save, fill in the requested missing field
     if SAVE_DRAFT:
         step = SAVE_DRAFT["step"]
         if step == "folder":
@@ -454,7 +487,6 @@ def answer_video_question(question: str) -> str:
             SAVE_DRAFT = None
             return save_custom_file(draft["folder"] or "", draft["file"] or "Notes", q_clean)
 
-    # 2. Universal Intent Parser handles ANY phrasing for saving/creating files vs chatting
     parsed = parse_user_intent(q_clean)
     if parsed.get("intent") == "save":
         folder = (parsed.get("folder") or "").strip(" .\"'") or None
@@ -473,15 +505,14 @@ def answer_video_question(question: str) -> str:
         SAVE_DRAFT = {"folder": folder, "file": file_name, "content": None, "step": "content"}
         return f"Got it (folder: '{folder}', file: '{file_name}'). What contents should I put inside the file?"
 
-    # 3. Hybrid Video + Pretrained Knowledge Q&A
     system_prompt = (
-        f"You are Sidekick, a smart study tutor helping the user understand the YouTube video: \"{CURRENT_VIDEO['title']}\".\n"
+        f"You are Sidekick, a smart study tutor helping the user understand: \"{CURRENT_VIDEO['title']}\".\n"
         "HOW TO ANSWER:\n"
-        "1. Combine information from the video notes & content below WITH your own general knowledge (physics, math, coding, science, history) to give complete, accurate answers.\n"
+        "1. Combine information from the extracted notes & source content below WITH your own general knowledge (physics, math, coding, science, history) to give complete, accurate answers.\n"
         "2. Expand with clear intuition and concrete examples when helpful.\n"
         "3. Keep explanations structured and easy to follow.\n\n"
-        f"--- KEY POINTS FROM VIDEO ---\n{CURRENT_VIDEO['notes'][:3500]}\n\n"
-        f"--- FULL VIDEO CONTENT ---\n{CURRENT_VIDEO['transcript'][:6500]}"
+        f"--- EXTRACTED STUDY NOTES ---\n{CURRENT_VIDEO['notes'][:3500]}\n\n"
+        f"--- FULL SOURCE CONTENT ---\n{CURRENT_VIDEO['transcript'][:6500]}"
     )
 
     VIDEO_CHAT_HISTORY.append({"role": "user", "content": q_clean})
@@ -500,19 +531,23 @@ def answer_video_question(question: str) -> str:
         print("Chat error:", e)
         return "Sorry, I hit a snag answering that—try asking again."
 
-
-def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, diagrams: list[dict]) -> str:
-    safe_title = html_lib.escape(video_title or "YouTube Study Notes")
+def build_notes_page(page_title: str, source_url: str, notes_html_body: str, diagrams: list[dict]) -> str:
+    safe_title = html_lib.escape(page_title or "Sidekick Study Notes")
     diag_blocks = []
     for d in diagrams:
         sec = int(d.get("seconds", 0))
-        ts = fmt_ts(sec)
-        heading = html_lib.escape(f"Diagram {d['num']} [{ts}] — {d['title']}")
+        if sec > 0:
+            ts = fmt_ts(sec)
+            heading = html_lib.escape(f"Diagram {d['num']} [{ts}] — {d['title']}")
+            jump_url = f"{source_url}&t={sec}s"
+            cap_html = f'<a href="{jump_url}" target="_blank" style="color:#a5b4fc;text-decoration:none;">{heading} ↗</a>'
+        else:
+            heading = html_lib.escape(f"Diagram {d['num']} — {d['title']}")
+            cap_html = f'<span style="color:#a5b4fc;">{heading}</span>'
         explanation = html_lib.escape(d["explanation"])
-        jump_url = f"{watch_url}&t={sec}s"
         diag_blocks.append(
             f'<div class="card">'
-            f'<div class="cap"><a href="{jump_url}" target="_blank" style="color:#a5b4fc;text-decoration:none;">{heading} ↗</a></div>'
+            f'<div class="cap">{cap_html}</div>'
             f'<img src="{d["image"]}" />'
             f'<div class="exp">{explanation}</div>'
             f'</div>'
@@ -520,7 +555,7 @@ def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, dia
     diags_html = (
         f'<h2>Diagram-by-Diagram Breakdown ({len(diag_blocks)})</h2><div class="grid">{"".join(diag_blocks)}</div>'
         if diag_blocks
-        else '<h2>Diagram-by-Diagram Breakdown</h2><p style="color:#a1a1aa;font-size:13px;">No clean diagram slides were detected in the recorded frames.</p>'
+        else '<h2>Diagram-by-Diagram Breakdown</h2><p style="color:#a1a1aa;font-size:13px;">No clean diagram images were detected on this page.</p>'
     )
 
     return f"""<!DOCTYPE html>
@@ -596,14 +631,14 @@ def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, dia
     <div id="chat-thread"></div>
     <div class="input-row">
       <span class="spark">✳</span>
-      <input id="q" placeholder="Ask about this video, or tell me to save/organize notes into a file..." />
+      <input id="q" placeholder="Ask about this topic, or tell me to save/organize notes into a file..." />
       <button class="new-chat" id="reset">New Chat ⌄</button>
       <button class="send-btn" id="send">↑</button>
     </div>
     <div class="chips">
       <button class="chip" data-p="Make a file">Make a file</button>
-      <button class="chip" data-p="Quiz me with 3 practice questions based on this video">Quiz me on this video</button>
-      <button class="chip" data-p="Explain the hardest formula or diagram from this video simply">Explain simply</button>
+      <button class="chip" data-p="Quiz me with 3 practice questions based on these notes">Quiz me</button>
+      <button class="chip" data-p="Explain the hardest formula or concept from these notes simply">Explain simply</button>
     </div>
   </div>
 
@@ -668,47 +703,52 @@ def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, dia
 </body>
 </html>"""
 
-
-def process_video(video_url: str, video_title: str, snapshots: list[dict]):
+def process_content(page_url: str, page_title: str, snapshots: list[dict], article_text: str = "", article_imgs: list[str] = None):
     global LATEST_HTML, CURRENT_VIDEO, VIDEO_CHAT_HISTORY, SAVE_DRAFT
-    print(f"Processing video: {video_title} ({len(snapshots)} frames captured)...")
+    vid_id = extract_youtube_id(page_url)
+    is_youtube = bool(vid_id)
+    print(f"Processing {'YouTube video' if is_youtube else 'Article'}: {page_title}...")
+
     try:
-        vid_id = extract_youtube_id(video_url)
-        if not vid_id:
-            LATEST_HTML = "<h2>Error: Could not find YouTube video ID in URL.</h2>"
-            subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
-            return
-
-        entries = get_transcript_entries(vid_id)
-        if not entries:
-            LATEST_HTML = "<h2>No captions/subtitles were available on this YouTube video.</h2>"
-            subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
-            return
-
-        clean_transcript = " ".join(e.text.replace("\n", " ").strip() for e in entries)[:14000]
+        if is_youtube:
+            entries = get_transcript_entries(vid_id)
+            if not entries:
+                LATEST_HTML = "<h2>No captions/subtitles were available on this YouTube video.</h2>"
+                subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
+                return
+            clean_text = " ".join(e.text.replace("\n", " ").strip() for e in entries)[:14000]
+            explained_diagrams = filter_and_explain_diagrams(snapshots, entries)
+            source_url = f"https://youtube.com{vid_id}"
+        else:
+            clean_text = re.sub(r"\s+", " ", article_text or "").strip()[:14000]
+            if len(clean_text) < 120:
+                LATEST_HTML = "<h2>Could not extract enough readable text from this webpage.</h2>"
+                subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
+                return
+            explained_diagrams = explain_article_images(article_imgs or [], clean_text)
+            source_url = page_url
 
         sys_prompt = (
-            "You are an exhaustive study note extractor. Your job is NOT to write a short summary—you must extract ALL key points, concepts, rules, formulas, steps, and worked examples taught during the video.\n"
+            "You are an exhaustive study note extractor. Your job is NOT to write a brief summary—you must extract ALL key points, definitions, rules, formulas, steps, and important facts from the content.\n"
             "STRICT RULES:\n"
-            "- Do NOT compress the lesson into a brief overview; capture every important point taught.\n"
-            "- Do NOT quote the transcript verbatim, do NOT include timestamps, and skip intros, greetings, and sponsor plugs.\n"
+            "- Capture every important concept taught; do not leave out key details.\n"
+            "- Do not quote verbatim, do not include timestamps, and skip navigation menus, intros, ads, or sponsor plugs.\n"
             "- Organize by clear topic headings (### Topic Heading) and thorough bullet points (- **Key Concept:** detailed explanation)."
         )
         out = llm.create_chat_completion(
             messages=[
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"Video Topic: {video_title}\n\nSpoken Content:\n{clean_transcript}"},
+                {"role": "user", "content": f"Title: {page_title}\n\nContent:\n{clean_text}"},
             ],
             temperature=0.2,
-            max_tokens=1100,
+            max_tokens=1150,
         )
         raw_notes = out["choices"][0]["message"]["content"].strip()
         notes_html_body = format_notes_html(raw_notes)
 
-        explained_diagrams = filter_and_explain_diagrams(snapshots, entries)
         CURRENT_VIDEO = {
-            "title": video_title,
-            "transcript": clean_transcript,
+            "title": page_title,
+            "transcript": clean_text,
             "notes": raw_notes,
             "notes_html": notes_html_body,
             "diagrams": explained_diagrams,
@@ -716,14 +756,11 @@ def process_video(video_url: str, video_title: str, snapshots: list[dict]):
         VIDEO_CHAT_HISTORY = []
         SAVE_DRAFT = None
 
-        watch_url = f"https://youtube.com{vid_id}"
-        LATEST_HTML = build_notes_page(video_title, watch_url, notes_html_body, explained_diagrams)
-
+        LATEST_HTML = build_notes_page(page_title, source_url, notes_html_body, explained_diagrams)
         print(f"Done! Opening http://localhost:{PORT}/view in background tab...")
         subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
     except Exception:
         traceback.print_exc()
-
 
 class SidekickHandler(http.server.BaseHTTPRequestHandler):
     def do_OPTIONS(self):
@@ -750,10 +787,12 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(b"ok")
-            process_video(
+            process_content(
                 body.get("url", ""),
-                body.get("title", "YouTube Notes"),
+                body.get("title", "Study Notes"),
                 body.get("snapshots", []),
+                body.get("text", ""),
+                body.get("images", []),
             )
 
         elif self.path == "/chat":
@@ -766,7 +805,7 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-
-print(f"Sidekick Universal Intent Notes + Diagrams + Folder Saver running on port {PORT}...")
+print(f"Sidekick Universal (YouTube + Articles + Diagrams + Folder Saver) running on port {PORT}...")
 with socketserver.TCPServer(("", PORT), SidekickHandler) as httpd:
     httpd.serve_forever()
+
