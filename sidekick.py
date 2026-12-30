@@ -2,9 +2,11 @@ import base64
 import html as html_lib
 import http.server
 import json
+import os
 import re
 import socketserver
 import subprocess
+import tempfile
 import urllib.parse
 import cv2
 import numpy as np
@@ -47,8 +49,60 @@ def get_transcript_entries(video_id: str):
         return []
 
 
+def ocr_frame(bgr_img) -> str:
+    """Uses built-in macOS Vision OCR to read titles, labels, and formulas inside a diagram frame."""
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+    try:
+        cv2.imwrite(tmp.name, bgr_img)
+        tmp.close()
+        swift_code = f'''
+        import Vision
+        import AppKit
+        let url = URL(fileURLWithPath: "{tmp.name}")
+        if let img = NSImage(contentsOf: url),
+           let cgImg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {{
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+            try? handler.perform([req])
+            let lines = (req.results ?? []).compactMap {{ $0.topCandidates(1).first?.string }}
+            print(lines.joined(separator: " | "))
+        }}
+        '''
+        return subprocess.check_output(["swift", "-e", swift_code], text=True, timeout=6).strip()
+    except Exception:
+        return ""
+    finally:
+        if os.path.exists(tmp.name):
+            os.remove(tmp.name)
+
+
+def explain_single_diagram(slide_text: str, spoken_context: str, ts: str) -> str:
+    """Asks Llama 3.2 to explain one specific diagram clearly in 2-3 short sentences."""
+    try:
+        out = llm.create_chat_completion(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a clear, concise tutor explaining a single diagram from an educational video. "
+                        "Using the text shown on the slide and what the speaker said at that moment, explain what this diagram shows and why it matters in 2-3 short, plain sentences."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Timestamp: [{ts}]\nText on Diagram Slide: {slide_text or '(Visual diagram)'}\nSpeaker Explanation: {spoken_context}",
+                },
+            ],
+            temperature=0.2,
+            max_tokens=140,
+        )
+        return out["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return spoken_context
+
+
 def skin_ratio_of(bgr_img) -> float:
-    """Returns fraction of skin-tone pixels in an image region."""
     hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
     lower_skin = np.array([0, 22, 55], dtype=np.uint8)
     upper_skin = np.array([24, 185, 255], dtype=np.uint8)
@@ -56,8 +110,8 @@ def skin_ratio_of(bgr_img) -> float:
     return float(np.mean(mask > 0))
 
 
-def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict]:
-    """Keeps real diagrams & auto-cropped split-screens while skipping talking heads and end-cards."""
+def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> list[dict]:
+    """Filters real diagrams, auto-crops split-screens, and generates a tailored explanation for each one."""
     if not snapshots:
         return []
 
@@ -67,8 +121,7 @@ def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict
 
     for s in snapshots:
         sec = int(s.get("seconds", 0))
-        # Skip intro cards (first 12s) and outro/sponsor end-cards (last 18s if video > 45s)
-        if sec < 12 or (max_sec > 45 and sec > max_sec - 18):
+        if sec < 10 or (max_sec > 45 and sec > max_sec - 15):
             continue
 
         img_url = s.get("image", "")
@@ -88,24 +141,20 @@ def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict
             right_skin = skin_ratio_of(right_half)
             total_skin = (left_skin + right_skin) / 2.0
 
-            # Case A: Split-screen (presenter on left, diagram/equations on right) -> auto-crop right half
             if left_skin > 0.032 and right_skin < 0.015:
                 frame = right_half
                 _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 img_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
-            # Case B: Reverse split-screen (presenter on right, diagram on left) -> auto-crop left half
             elif right_skin > 0.032 and left_skin < 0.015:
                 frame = left_half
                 _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 img_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
-            # Case C: Full-screen talking head -> reject
             elif total_skin > 0.032:
                 continue
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             norm_gray = cv2.resize(gray, (320, 180))
 
-            # Reject duplicate or near-identical slides
             if any(np.mean(cv2.absdiff(norm_gray, prev)) < 16.0 for prev in kept_grays):
                 continue
 
@@ -121,19 +170,11 @@ def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict
             total_score = (edge_density * 100.0) + (bg_uniformity * 25.0)
 
             kept_grays.append(norm_gray)
-
-            nearby_words = [
-                e.text.replace("\n", " ").strip()
-                for e in transcript_entries
-                if abs(e.start - sec) <= 6
-            ]
-            context_line = " ".join(nearby_words)[:110] or f"Diagram at {fmt_ts(sec)}"
-
             scored_frames.append({
                 "score": total_score,
                 "seconds": sec,
                 "image": img_url,
-                "label": context_line,
+                "frame": frame,
             })
         except Exception:
             continue
@@ -141,7 +182,29 @@ def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict
     scored_frames.sort(key=lambda x: x["score"], reverse=True)
     top = scored_frames[:6]
     top.sort(key=lambda x: x["seconds"])
-    return top
+
+    # Now generate a dedicated title + explanation for each kept diagram one by one
+    explained = []
+    for idx, item in enumerate(top, start=1):
+        sec = item["seconds"]
+        ts = fmt_ts(sec)
+        slide_text = ocr_frame(item["frame"])
+        spoken = " ".join(
+            e.text.replace("\n", " ").strip()
+            for e in transcript_entries
+            if abs(e.start - sec) <= 10
+        )
+        title_snippet = (slide_text.split("|")[0].strip() if slide_text else "") or f"Diagram #{idx}"
+        explanation = explain_single_diagram(slide_text, spoken, ts)
+        explained.append({
+            "num": idx,
+            "seconds": sec,
+            "title": title_snippet[:65],
+            "image": item["image"],
+            "explanation": explanation,
+        })
+
+    return explained
 
 
 def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams: list[dict]) -> str:
@@ -151,15 +214,20 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
     for d in diagrams:
         sec = int(d.get("seconds", 0))
         ts = fmt_ts(sec)
-        label = html_lib.escape(d.get("label") or f"Diagram at {ts}")
+        heading = html_lib.escape(f"Diagram {d['num']} [{ts}] — {d['title']}")
+        explanation = html_lib.escape(d["explanation"])
         jump_url = f"{watch_url}&t={sec}s"
         diag_blocks.append(
-            f'<div class="card"><div class="cap"><a href="{jump_url}" target="_blank" style="color:#a5b4fc;text-decoration:none;">[{ts}] {label} ↗</a></div><img src="{d["image"]}" /></div>'
+            f'<div class="card">'
+            f'<div class="cap"><a href="{jump_url}" target="_blank" style="color:#a5b4fc;text-decoration:none;">{heading} ↗</a></div>'
+            f'<img src="{d["image"]}" />'
+            f'<div class="exp">{explanation}</div>'
+            f'</div>'
         )
     diags_html = (
-        f'<h2>Extracted Diagrams & Visuals ({len(diag_blocks)})</h2><div class="grid">{"".join(diag_blocks)}</div>'
+        f'<h2>Diagram-by-Diagram Breakdown ({len(diag_blocks)})</h2><div class="grid">{"".join(diag_blocks)}</div>'
         if diag_blocks
-        else '<h2>Extracted Diagrams & Visuals</h2><p style="color:#a1a1aa;font-size:13px;">No clean diagram slides were detected in the recorded frames.</p>'
+        else '<h2>Diagram-by-Diagram Breakdown</h2><p style="color:#a1a1aa;font-size:13px;">No clean diagram slides were detected in the recorded frames.</p>'
     )
 
     return f"""<!DOCTYPE html>
@@ -168,16 +236,17 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
   <meta charset="utf-8" />
   <title>{safe_title} - Sidekick Notes</title>
   <style>
-    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f0f12; color: #f4f4f5; max-width: 860px; margin: 32px auto; padding: 0 20px; line-height: 1.6; }}
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f0f12; color: #f4f4f5; max-width: 880px; margin: 32px auto; padding: 0 20px; line-height: 1.6; }}
     .bar {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #27272a; padding-bottom: 14px; margin-bottom: 20px; }}
     h1 {{ font-size: 20px; margin: 0; color: #a5b4fc; }}
     h2 {{ font-size: 17px; margin-top: 28px; color: #a5b4fc; }}
     button {{ background: #6366f1; color: white; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }}
     .notes {{ background: #18181b; border: 1px solid #27272a; border-radius: 12px; padding: 20px; white-space: pre-wrap; font-size: 14px; }}
-    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-top: 12px; }}
-    .card {{ background: #18181b; border: 1px solid #27272a; border-radius: 10px; padding: 12px; }}
-    .cap {{ font-size: 13px; font-weight: 600; color: #c7d2fe; margin-bottom: 8px; }}
-    img {{ width: 100%; border-radius: 6px; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 18px; margin-top: 12px; }}
+    .card {{ background: #18181b; border: 1px solid #27272a; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
+    .cap {{ font-size: 14px; font-weight: 700; color: #c7d2fe; }}
+    img {{ width: 100%; border-radius: 6px; border: 1px solid #27272a; }}
+    .exp {{ font-size: 13px; color: #e4e4e7; background: #09090b; padding: 10px 12px; border-radius: 8px; border-left: 3px solid #6366f1; }}
   </style>
 </head>
 <body>
@@ -189,7 +258,9 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
   {diags_html}
   <script>
     document.getElementById("cp").onclick = () => {{
-      navigator.clipboard.writeText(document.getElementById("txt").innerText);
+      const notes = document.getElementById("txt").innerText;
+      const exps = [...document.querySelectorAll(".card")].map(c => c.innerText).join("\\n\\n");
+      navigator.clipboard.writeText(notes + "\\n\\n--- DIAGRAMS ---\\n\\n" + exps);
       document.getElementById("cp").textContent = "Copied!";
       setTimeout(() => document.getElementById("cp").textContent = "Copy All Notes", 1500);
     }};
@@ -232,11 +303,10 @@ def process_video(video_url: str, video_title: str, snapshots: list[dict]):
     )
     notes_text = out["choices"][0]["message"]["content"].strip()
 
-    real_diagrams = filter_real_diagrams(snapshots, entries)
+    explained_diagrams = filter_and_explain_diagrams(snapshots, entries)
     watch_url = urllib.parse.urlunparse(("https", "youtube.com", "/watch", "", f"v={vid_id}", ""))
-    LATEST_HTML = build_notes_page(video_title, watch_url, notes_text, real_diagrams)
+    LATEST_HTML = build_notes_page(video_title, watch_url, notes_text, explained_diagrams)
 
-    # Open finished notes + sorted diagrams in a BACKGROUND Chrome tab (-g keeps YouTube focused)
     subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
     return True
 
@@ -275,6 +345,6 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-print(f"Sidekick Smart Diagram + Notes Engine running on port {PORT}...")
+print(f"Sidekick Diagram-by-Diagram Explainer running on port {PORT}...")
 with socketserver.TCPServer(("", PORT), SidekickHandler) as httpd:
     httpd.serve_forever()
