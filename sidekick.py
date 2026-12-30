@@ -7,6 +7,7 @@ import re
 import socketserver
 import subprocess
 import tempfile
+import traceback
 import urllib.parse
 import cv2
 import numpy as np
@@ -15,9 +16,13 @@ from llama_cpp import Llama
 from youtube_transcript_api import YouTubeTranscriptApi
 
 PORT = 8765
+NOTES_ROOT = os.path.expanduser("~/Documents/Sidekick Notes")
+os.makedirs(NOTES_ROOT, exist_ok=True)
+
 LATEST_HTML = "<h2>No notes extracted yet—click the purple dot on YouTube first!</h2>"
-CURRENT_VIDEO = {"title": "", "transcript": "", "notes": ""}
+CURRENT_VIDEO = {"title": "", "transcript": "", "notes": "", "notes_html": "", "diagrams": []}
 VIDEO_CHAT_HISTORY = []
+SAVE_DRAFT = None
 
 print("Loading local Llama 3.2 model onto Mac GPU...")
 MODEL_PATH = hf_hub_download(
@@ -25,6 +30,159 @@ MODEL_PATH = hf_hub_download(
     filename="Llama-3.2-3B-Instruct-Q4_K_M.gguf",
 )
 llm = Llama(model_path=MODEL_PATH, n_ctx=8192, n_gpu_layers=-1, verbose=False)
+
+
+def sanitize_name(name: str, fallback: str) -> str:
+    clean = re.sub(r'[\\/*?:"<>|]', "", name).strip(" .")
+    return clean[:80] if clean else fallback
+
+
+def parse_user_intent(user_text: str) -> dict:
+    """Uses Llama 3.2 to classify ANY phrasing into 'save' vs 'chat' and extract folder/file/content."""
+    try:
+        out = llm.create_chat_completion(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an intent and parameter extractor for a study notes app.\n"
+                        "Decide if the user wants to SAVE/CREATE/STORE a file or folder (intent = \"save\") OR ask a normal question/chat (intent = \"chat\").\n"
+                        "If intent is \"save\", extract:\n"
+                        "- \"folder\": exact folder name if mentioned, else null\n"
+                        "- \"file\": exact file name if mentioned, else null\n"
+                        "- \"content\": what they want inside the file if mentioned (e.g., \"all notes and diagrams\", \"only key points\", \"just diagrams\", or custom text), else null\n"
+                        "Reply with ONLY valid JSON.\n"
+                        "Examples:\n"
+                        "1. 'first make a folder called test, in the folder add a file called \"ai in two minutes\", it should have all the notes and diagrams in this tab' -> "
+                        "{\"intent\": \"save\", \"folder\": \"test\", \"file\": \"ai in two minutes\", \"content\": \"all notes and diagrams\"}\n"
+                        "2. 'put this whole tab into a doc named Circuits inside Physics' -> "
+                        "{\"intent\": \"save\", \"folder\": \"Physics\", \"file\": \"Circuits\", \"content\": \"whole tab\"}\n"
+                        "3. 'save this for me' -> {\"intent\": \"save\", \"folder\": null, \"file\": null, \"content\": null}\n"
+                        "4. 'why does parallel resistance decrease?' -> {\"intent\": \"chat\", \"folder\": null, \"file\": null, \"content\": null}"
+                    ),
+                },
+                {"role": "user", "content": user_text},
+            ],
+            temperature=0.0,
+            max_tokens=110,
+        )
+        raw = out["choices"][0]["message"]["content"].strip()
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if m:
+            data = json.loads(m.group(0))
+            if data.get("intent") in ("save", "chat"):
+                return data
+    except Exception:
+        pass
+    return {"intent": "chat", "folder": None, "file": None, "content": None}
+
+
+def extract_clean_label(user_sentence: str, label_type: str) -> str:
+    """Extracts just the clean folder or file name when answering a follow-up question."""
+    try:
+        out = llm.create_chat_completion(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        f"Extract ONLY the exact {label_type} name from the user's reply. "
+                        "Strip out conversational words like 'call it', 'make a folder named', 'put it in'. "
+                        "Reply with ONLY the clean name and nothing else."
+                    ),
+                },
+                {"role": "user", "content": user_sentence},
+            ],
+            temperature=0.0,
+            max_tokens=20,
+        )
+        cleaned = out["choices"][0]["message"]["content"].strip(" .\"'")
+        return cleaned if cleaned else user_sentence.strip(" .\"'")
+    except Exception:
+        return user_sentence.strip(" .\"'")
+
+
+def resolve_contents(content_instruction: str) -> tuple[str, str]:
+    """Interprets any phrasing for what goes inside the file (whole tab, only notes, only diagrams, or custom text)."""
+    low = content_instruction.strip().lower()
+    notes_html = CURRENT_VIDEO.get("notes_html", "")
+
+    diag_parts = []
+    for d in CURRENT_VIDEO.get("diagrams", []):
+        ts = fmt_ts(int(d.get("seconds", 0)))
+        diag_parts.append(
+            f'<div class="card">'
+            f'<h3>Diagram {d["num"]} [{ts}] — {html_lib.escape(d["title"])}</h3>'
+            f'<img src="{d["image"]}" />'
+            f'<div class="exp">{html_lib.escape(d["explanation"])}</div>'
+            f'</div>'
+        )
+    diags_html = f'<div class="grid">{"".join(diag_parts)}</div>' if diag_parts else "<p>No diagrams captured.</p>"
+
+    wants_notes = any(
+        w in low for w in ("note", "everything", "whole", "all", "tab", "summary", "key point", "extracted", "this")
+    )
+    wants_only_diagrams = ("diagram" in low) and not any(
+        w in low for w in ("note", "everything", "whole", "all", "tab", "key point")
+    )
+
+    if wants_only_diagrams:
+        return f"<h2>Diagrams &amp; Explanations</h2>{diags_html}", ".html"
+    if "only" in low and "diagram" not in low and wants_notes:
+        return f'<div class="notes">{notes_html}</div>', ".html"
+    if wants_notes:
+        body = f'<div class="notes">{notes_html}</div><h2>Diagrams &amp; Explanations</h2>{diags_html}'
+        return body, ".html"
+
+    escaped = html_lib.escape(content_instruction.strip()).replace("\n", "<br/>")
+    return f"<p>{escaped}</p>", ".html"
+
+
+def save_custom_file(folder_name: str, file_name: str, content_instruction: str) -> str:
+    folder_clean = (folder_name or "").strip(" .!\"'")
+    if folder_clean and folder_clean.lower() not in ("root", "main", "none", "default"):
+        safe_folder = sanitize_name(folder_clean, "General")
+        target_dir = os.path.join(NOTES_ROOT, safe_folder)
+        folder_label = f"Documents/Sidekick Notes/{safe_folder}"
+    else:
+        target_dir = NOTES_ROOT
+        folder_label = "Documents/Sidekick Notes"
+
+    os.makedirs(target_dir, exist_ok=True)
+
+    body_html, default_ext = resolve_contents(content_instruction)
+    safe_file = sanitize_name(file_name, "Notes")
+    if not re.search(r"\.(html|md|txt)$", safe_file, flags=re.IGNORECASE):
+        safe_file += default_ext
+
+    full_path = os.path.join(target_dir, safe_file)
+    title_label = re.sub(r"\.(html|md|txt)$", "", safe_file, flags=re.IGNORECASE)
+
+    if safe_file.lower().endswith((".txt", ".md")):
+        plain = re.sub(r"<[^>]+>", "", body_html)
+        with open(full_path, "w", encoding="utf-8") as f:
+            f.write(f"# {title_label}\n\n{plain}")
+    else:
+        doc = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8" /><title>{html_lib.escape(title_label)}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: #141416; color: #f4f4f5; max-width: 860px; margin: 32px auto; padding: 0 20px; line-height: 1.65; }}
+  h1 {{ font-size: 22px; border-bottom: 1px solid #27272a; padding-bottom: 12px; }}
+  h2 {{ font-size: 18px; margin-top: 28px; color: #d97757; }}
+  h3 {{ font-size: 16px; color: #a5b4fc; margin: 18px 0 8px 0; border-bottom: 1px solid #2c2c30; padding-bottom: 4px; }}
+  .notes {{ background: #1c1c1f; border: 1px solid #2c2c30; border-radius: 14px; padding: 22px 26px; font-size: 14.5px; }}
+  ul {{ margin: 6px 0 14px 0; padding-left: 20px; }}
+  li {{ margin-bottom: 7px; color: #e4e4e7; }}
+  p {{ margin: 8px 0; color: #d4d4d8; }}
+  strong {{ color: #ffffff; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; margin-top: 12px; }}
+  .card {{ background: #1c1c1f; border: 1px solid #2c2c30; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
+  img {{ width: 100%; border-radius: 8px; border: 1px solid #2c2c30; }}
+  .exp {{ font-size: 13px; color: #d4d4d8; background: #141416; padding: 10px 12px; border-radius: 8px; border-left: 3px solid #d97757; }}
+</style></head><body><h1>{html_lib.escape(title_label)}</h1>{body_html}</body></html>"""
+        with open(full_path, "w", encoding="utf-8") as f:
+            f.write(doc)
+
+    return f"Created '{safe_file}' inside {folder_label} with all your requested contents!"
 
 
 def extract_youtube_id(url: str):
@@ -52,7 +210,6 @@ def get_transcript_entries(video_id: str):
 
 
 def format_notes_html(raw_md: str) -> str:
-    """Converts markdown headings, bold text, and bullets into clean, readable HTML."""
     lines = raw_md.splitlines()
     html_parts = []
     in_list = False
@@ -65,11 +222,9 @@ def format_notes_html(raw_md: str) -> str:
                 in_list = False
             continue
 
-        # Escape HTML first, then apply clean bold formatting
         esc = html_lib.escape(s)
         esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
 
-        # Heading lines (### Title or **Standalone Title**)
         if s.startswith("#") or (s.startswith("**") and s.endswith("**") and len(s) < 80):
             if in_list:
                 html_parts.append("</ul>")
@@ -185,37 +340,40 @@ def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> li
             h, w = frame.shape[:2]
             left_half = frame[:, : w // 2]
             right_half = frame[:, w // 2 :]
+            center_zone = frame[int(h * 0.1) :, int(w * 0.25) : int(w * 0.75)]
+
             left_skin = skin_ratio_of(left_half)
             right_skin = skin_ratio_of(right_half)
+            center_skin = skin_ratio_of(center_zone)
             total_skin = (left_skin + right_skin) / 2.0
 
-            if left_skin > 0.032 and right_skin < 0.015:
+            if left_skin > 0.028 and right_skin < 0.012:
                 frame = right_half
                 _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 img_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
-            elif right_skin > 0.032 and left_skin < 0.015:
+            elif right_skin > 0.028 and left_skin < 0.012:
                 frame = left_half
                 _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 img_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
-            elif total_skin > 0.032:
+            elif center_skin > 0.022 or total_skin > 0.026:
                 continue
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             norm_gray = cv2.resize(gray, (320, 180))
 
-            if any(np.mean(cv2.absdiff(norm_gray, prev)) < 16.0 for prev in kept_grays):
+            if any(np.mean(cv2.absdiff(norm_gray, prev)) < 20.0 for prev in kept_grays):
                 continue
 
             edges = cv2.Canny(gray, 80, 180)
             edge_density = float(np.mean(edges > 0))
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
-            if edge_density < 0.012 or edge_density > 0.28 or sharpness < 80:
+            if edge_density < 0.018 or edge_density > 0.26 or sharpness < 100:
                 continue
 
             hist = cv2.calcHist([gray], [0], None, [32], [0, 256])
             bg_uniformity = float(np.max(hist) / gray.size)
-            total_score = (edge_density * 100.0) + (bg_uniformity * 25.0)
+            total_score = (edge_density * 110.0) + (bg_uniformity * 25.0)
 
             kept_grays.append(norm_gray)
             scored_frames.append({
@@ -254,22 +412,79 @@ def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> li
 
 
 def answer_video_question(question: str) -> str:
-    global VIDEO_CHAT_HISTORY
-    if question.strip().lower() == "__reset__":
+    global VIDEO_CHAT_HISTORY, SAVE_DRAFT
+    q_clean = question.strip()
+    low = q_clean.lower()
+
+    if low == "__reset__":
         VIDEO_CHAT_HISTORY = []
+        SAVE_DRAFT = None
         return "Started a new chat about this video!"
 
+    if low in ("cancel", "nevermind", "stop", "abort") and SAVE_DRAFT:
+        SAVE_DRAFT = None
+        return "Cancelled file creation."
+
+    # 1. If already in a multi-step file save, fill in the requested missing field
+    if SAVE_DRAFT:
+        step = SAVE_DRAFT["step"]
+        if step == "folder":
+            SAVE_DRAFT["folder"] = extract_clean_label(q_clean, "folder")
+            if not SAVE_DRAFT["file"]:
+                SAVE_DRAFT["step"] = "file"
+                return f"Got it—I'll create/use the folder '{SAVE_DRAFT['folder']}'. What should the file name be?"
+            if not SAVE_DRAFT["content"]:
+                SAVE_DRAFT["step"] = "content"
+                return f"Got it (folder: '{SAVE_DRAFT['folder']}'). What contents should I put inside the file?"
+            draft = SAVE_DRAFT
+            SAVE_DRAFT = None
+            return save_custom_file(draft["folder"], draft["file"], draft["content"])
+
+        if step == "file":
+            SAVE_DRAFT["file"] = extract_clean_label(q_clean, "file")
+            if not SAVE_DRAFT["content"]:
+                SAVE_DRAFT["step"] = "content"
+                return f"Got it (file: '{SAVE_DRAFT['file']}'). What contents should I put inside the file?"
+            draft = SAVE_DRAFT
+            SAVE_DRAFT = None
+            return save_custom_file(draft["folder"] or "", draft["file"], draft["content"])
+
+        if step == "content":
+            draft = SAVE_DRAFT
+            SAVE_DRAFT = None
+            return save_custom_file(draft["folder"] or "", draft["file"] or "Notes", q_clean)
+
+    # 2. Universal Intent Parser handles ANY phrasing for saving/creating files vs chatting
+    parsed = parse_user_intent(q_clean)
+    if parsed.get("intent") == "save":
+        folder = (parsed.get("folder") or "").strip(" .\"'") or None
+        file_name = (parsed.get("file") or "").strip(" .\"'") or None
+        content = (parsed.get("content") or "").strip() or None
+
+        if folder and file_name and content:
+            return save_custom_file(folder, file_name, content)
+
+        if not folder:
+            SAVE_DRAFT = {"folder": None, "file": file_name, "content": content, "step": "folder"}
+            return "Which folder should I make (or use) for it?"
+        if not file_name:
+            SAVE_DRAFT = {"folder": folder, "file": None, "content": content, "step": "file"}
+            return f"Got it—I'll create/use the folder '{folder}'. What should the file name be?"
+        SAVE_DRAFT = {"folder": folder, "file": file_name, "content": None, "step": "content"}
+        return f"Got it (folder: '{folder}', file: '{file_name}'). What contents should I put inside the file?"
+
+    # 3. Hybrid Video + Pretrained Knowledge Q&A
     system_prompt = (
         f"You are Sidekick, a smart study tutor helping the user understand the YouTube video: \"{CURRENT_VIDEO['title']}\".\n"
         "HOW TO ANSWER:\n"
-        "1. Combine information from the video transcript & notes below WITH your own general knowledge (physics, math, coding, science, history) to give complete, accurate answers.\n"
+        "1. Combine information from the video notes & content below WITH your own general knowledge (physics, math, coding, science, history) to give complete, accurate answers.\n"
         "2. Expand with clear intuition and concrete examples when helpful.\n"
         "3. Keep explanations structured and easy to follow.\n\n"
-        f"--- STUDY NOTES ---\n{CURRENT_VIDEO['notes'][:3500]}\n\n"
-        f"--- VIDEO CONTENT ---\n{CURRENT_VIDEO['transcript'][:6500]}"
+        f"--- KEY POINTS FROM VIDEO ---\n{CURRENT_VIDEO['notes'][:3500]}\n\n"
+        f"--- FULL VIDEO CONTENT ---\n{CURRENT_VIDEO['transcript'][:6500]}"
     )
 
-    VIDEO_CHAT_HISTORY.append({"role": "user", "content": question})
+    VIDEO_CHAT_HISTORY.append({"role": "user", "content": q_clean})
     VIDEO_CHAT_HISTORY = VIDEO_CHAT_HISTORY[-8:]
 
     try:
@@ -332,7 +547,6 @@ def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, dia
     img {{ width: 100%; border-radius: 8px; border: 1px solid #2c2c30; }}
     .exp {{ font-size: 13px; color: #d4d4d8; background: #141416; padding: 10px 12px; border-radius: 8px; border-left: 3px solid #d97757; }}
 
-    /* Floating Prompt Dock at Bottom */
     .dock-wrap {{
       position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
       width: min(840px, calc(100% - 32px)); z-index: 999;
@@ -382,13 +596,13 @@ def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, dia
     <div id="chat-thread"></div>
     <div class="input-row">
       <span class="spark">✳</span>
-      <input id="q" placeholder="Ask anything about this video or topic..." />
+      <input id="q" placeholder="Ask about this video, or tell me to save/organize notes into a file..." />
       <button class="new-chat" id="reset">New Chat ⌄</button>
       <button class="send-btn" id="send">↑</button>
     </div>
     <div class="chips">
+      <button class="chip" data-p="Make a file">Make a file</button>
       <button class="chip" data-p="Quiz me with 3 practice questions based on this video">Quiz me on this video</button>
-      <button class="chip" data-p="Give me a real-world example of the main concept in this video">Real-world example</button>
       <button class="chip" data-p="Explain the hardest formula or diagram from this video simply">Explain simply</button>
     </div>
   </div>
@@ -418,7 +632,7 @@ def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, dia
 
       const aDiv = document.createElement("div");
       aDiv.className = "msg-a";
-      aDiv.textContent = "Thinking...";
+      aDiv.textContent = "Working...";
       thread.appendChild(aDiv);
       thread.scrollTop = thread.scrollHeight;
 
@@ -456,46 +670,59 @@ def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, dia
 
 
 def process_video(video_url: str, video_title: str, snapshots: list[dict]):
-    global LATEST_HTML, CURRENT_VIDEO, VIDEO_CHAT_HISTORY
-    vid_id = extract_youtube_id(video_url)
-    if not vid_id:
-        return False
+    global LATEST_HTML, CURRENT_VIDEO, VIDEO_CHAT_HISTORY, SAVE_DRAFT
+    print(f"Processing video: {video_title} ({len(snapshots)} frames captured)...")
+    try:
+        vid_id = extract_youtube_id(video_url)
+        if not vid_id:
+            LATEST_HTML = "<h2>Error: Could not find YouTube video ID in URL.</h2>"
+            subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
+            return
 
-    entries = get_transcript_entries(vid_id)
-    if not entries:
-        return False
+        entries = get_transcript_entries(vid_id)
+        if not entries:
+            LATEST_HTML = "<h2>No captions/subtitles were available on this YouTube video.</h2>"
+            subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
+            return
 
-    # Join transcript into clean flowing text WITHOUT [00:XX] timestamps so Llama synthesizes real notes
-    clean_transcript = " ".join(e.text.replace("\n", " ").strip() for e in entries)[:14000]
+        clean_transcript = " ".join(e.text.replace("\n", " ").strip() for e in entries)[:14000]
 
-    sys_prompt = (
-        "You are an expert student note-taker. Rewrite the spoken lecture below into clean, synthesized study notes.\n"
-        "STRICT RULES:\n"
-        "- NEVER quote the transcript word-for-word, NEVER include timestamps, and NEVER include video intros, greetings, sponsor mentions, or 'comment below' prompts.\n"
-        "- Synthesize the core ideas in your own clear, concise words.\n"
-        "- Organize using section headings (### Section Title) and concise bullet points (- **Key Term:** clear explanation).\n"
-        "- Highlight all formulas, rules, and worked numerical examples clearly."
-    )
-    out = llm.create_chat_completion(
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": f"Video Topic: {video_title}\n\nSpoken Content:\n{clean_transcript}"},
-        ],
-        temperature=0.25,
-        max_tokens=950,
-    )
-    raw_notes = out["choices"][0]["message"]["content"].strip()
-    notes_html_body = format_notes_html(raw_notes)
+        sys_prompt = (
+            "You are an exhaustive study note extractor. Your job is NOT to write a short summary—you must extract ALL key points, concepts, rules, formulas, steps, and worked examples taught during the video.\n"
+            "STRICT RULES:\n"
+            "- Do NOT compress the lesson into a brief overview; capture every important point taught.\n"
+            "- Do NOT quote the transcript verbatim, do NOT include timestamps, and skip intros, greetings, and sponsor plugs.\n"
+            "- Organize by clear topic headings (### Topic Heading) and thorough bullet points (- **Key Concept:** detailed explanation)."
+        )
+        out = llm.create_chat_completion(
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": f"Video Topic: {video_title}\n\nSpoken Content:\n{clean_transcript}"},
+            ],
+            temperature=0.2,
+            max_tokens=1100,
+        )
+        raw_notes = out["choices"][0]["message"]["content"].strip()
+        notes_html_body = format_notes_html(raw_notes)
 
-    CURRENT_VIDEO = {"title": video_title, "transcript": clean_transcript, "notes": raw_notes}
-    VIDEO_CHAT_HISTORY = []
+        explained_diagrams = filter_and_explain_diagrams(snapshots, entries)
+        CURRENT_VIDEO = {
+            "title": video_title,
+            "transcript": clean_transcript,
+            "notes": raw_notes,
+            "notes_html": notes_html_body,
+            "diagrams": explained_diagrams,
+        }
+        VIDEO_CHAT_HISTORY = []
+        SAVE_DRAFT = None
 
-    explained_diagrams = filter_and_explain_diagrams(snapshots, entries)
-    watch_url = urllib.parse.urlunparse(("https", "youtube.com", "/watch", "", f"v={vid_id}", ""))
-    LATEST_HTML = build_notes_page(video_title, watch_url, notes_html_body, explained_diagrams)
+        watch_url = f"https://youtube.com{vid_id}"
+        LATEST_HTML = build_notes_page(video_title, watch_url, notes_html_body, explained_diagrams)
 
-    subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
-    return True
+        print(f"Done! Opening http://localhost:{PORT}/view in background tab...")
+        subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
+    except Exception:
+        traceback.print_exc()
 
 
 class SidekickHandler(http.server.BaseHTTPRequestHandler):
@@ -518,16 +745,16 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8"))
 
         if self.path == "/trigger":
-            process_video(
-                body.get("url", ""),
-                body.get("title", "YouTube Notes"),
-                body.get("snapshots", []),
-            )
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(b"ok")
+            process_video(
+                body.get("url", ""),
+                body.get("title", "YouTube Notes"),
+                body.get("snapshots", []),
+            )
 
         elif self.path == "/chat":
             reply = answer_video_question(body.get("question", ""))
@@ -540,6 +767,6 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-print(f"Sidekick Synthesized Notes + Diagrams + Interactive Chat running on port {PORT}...")
+print(f"Sidekick Universal Intent Notes + Diagrams + Folder Saver running on port {PORT}...")
 with socketserver.TCPServer(("", PORT), SidekickHandler) as httpd:
     httpd.serve_forever()
