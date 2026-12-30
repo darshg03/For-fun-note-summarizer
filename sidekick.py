@@ -6,6 +6,7 @@ import re
 import shutil
 import socketserver
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 import cv2
@@ -57,33 +58,45 @@ def get_transcript(video_id: str, max_chars: int = 14000) -> str:
 
 
 def grab_video_frames(watch_url: str, timestamps_sec: list[int]) -> list[str]:
-    """Downloads low-res MP4 via yt-dlp and captures exact diagram frames using OpenCV."""
-    if not timestamps_sec or not shutil.which("yt-dlp"):
+    """Uses your .venv's yt-dlp directly + OpenCV to capture exact video frames."""
+    if not timestamps_sec:
         return []
     tmp_dir = tempfile.mkdtemp()
     vid_path = os.path.join(tmp_dir, "video.mp4")
     images = []
     try:
-        subprocess.run(
-            ["yt-dlp", "-f", "best[height<=480][ext=mp4]/worst[ext=mp4]", "-o", vid_path, watch_url],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=50,
-            check=True,
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                "-f",
+                "18/best[ext=mp4][height<=480]/worst[ext=mp4]",
+                "-o",
+                vid_path,
+                watch_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
+        if not os.path.exists(vid_path):
+            print("yt-dlp error:", res.stderr[-300:])
+            return []
+
         cap = cv2.VideoCapture(vid_path)
         for sec in timestamps_sec[:4]:
             cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
             ok, frame = cap.read()
             if ok:
-                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 84])
+                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 b64 = base64.b64encode(buf).decode("utf-8")
                 images.append(f"data:image/jpeg;base64,{b64}")
             else:
                 images.append("")
         cap.release()
     except Exception as e:
-        print("Frame grab note:", e)
+        print("Frame grab error:", e)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return images
@@ -94,13 +107,18 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
     safe_notes = html_lib.escape(notes_text)
     diag_blocks = []
     for d in diagrams:
-        if d.get("image"):
-            cap = html_lib.escape(f"[{d['timestamp']}] {d['label']}")
-            diag_blocks.append(
-                f'<div class="card"><div class="cap">{cap}</div><img src="{d["image"]}" /></div>'
-            )
+        cap = html_lib.escape(f"[{d['timestamp']}] {d['label']}")
+        jump_url = f"{watch_url}&t={d['seconds']}s"
+        img_tag = (
+            f'<img src="{d["image"]}" />'
+            if d.get("image")
+            else '<div style="font-size:12px;color:#a1a1aa;margin-top:6px;">(Frame preview unavailable—click timestamp above to jump directly to this visual)</div>'
+        )
+        diag_blocks.append(
+            f'<div class="card"><div class="cap"><a href="{jump_url}" target="_blank" style="color:#a5b4fc;text-decoration:none;">{cap} ↗</a></div>{img_tag}</div>'
+        )
     diags_html = (
-        f'<h2>Extracted Video Diagrams</h2><div class="grid">{"".join(diag_blocks)}</div>'
+        f'<h2>Key Visuals & Diagram Moments</h2><div class="grid">{"".join(diag_blocks)}</div>'
         if diag_blocks
         else ""
     )
@@ -167,21 +185,21 @@ def process_video(video_url: str, video_title: str):
     )
     notes_text = out["choices"][0]["message"]["content"].strip()
 
-    # 2. Pinpoint up to 4 timestamps where diagrams/visuals appear
+    # 2. Pick 4 important timestamps where key visual concepts, diagrams, or examples appear
     diag_out = llm.create_chat_completion(
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "Pick up to 4 timestamps in the transcript where key visual diagrams, architectures, graphs, or formulas are shown.\n"
-                    "Output ONLY lines in this exact format (one per line, no extra text):\n"
-                    "MM:SS | Short description of diagram"
+                    "Pick 4 important timestamps from the transcript where the main visual concepts, diagrams, or examples are shown.\n"
+                    "You MUST output 4 lines in this exact format (one per line, no extra text):\n"
+                    "MM:SS | Short title of visual/concept"
                 ),
             },
             {"role": "user", "content": transcript[:10000]},
         ],
         temperature=0.1,
-        max_tokens=150,
+        max_tokens=160,
     )
     raw_diags = diag_out["choices"][0]["message"]["content"].strip()
 
@@ -192,7 +210,9 @@ def process_video(video_url: str, video_title: str):
             mins, secs, label = int(m.group(1)), int(m.group(2)), m.group(3).strip()
             total_sec = mins * 60 + secs
             seconds_list.append(total_sec)
-            parsed_diags.append({"timestamp": f"{mins:02d}:{secs:02d}", "label": label, "image": ""})
+            parsed_diags.append(
+                {"timestamp": f"{mins:02d}:{secs:02d}", "seconds": total_sec, "label": label, "image": ""}
+            )
 
     # 3. Grab actual video frames using the guaranteed-valid watch URL
     watch_url = urllib.parse.urlunparse(("https", "youtube.com", "/watch", "", f"v={vid_id}", ""))
