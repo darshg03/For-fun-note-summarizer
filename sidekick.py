@@ -47,25 +47,30 @@ def get_transcript_entries(video_id: str):
         return []
 
 
-def is_presenter_frame(frame) -> bool:
-    """Detects if a human presenter is dominating the frame via HSV skin-tone ratio."""
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    lower_skin = np.array([0, 25, 60], dtype=np.uint8)
-    upper_skin = np.array([22, 180, 255], dtype=np.uint8)
-    skin_mask = cv2.inRange(hsv, lower_skin, upper_skin)
-    skin_ratio = float(np.mean(skin_mask > 0))
-    return skin_ratio > 0.085
+def skin_ratio_of(bgr_img) -> float:
+    """Returns fraction of skin-tone pixels in an image region."""
+    hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
+    lower_skin = np.array([0, 22, 55], dtype=np.uint8)
+    upper_skin = np.array([24, 185, 255], dtype=np.uint8)
+    mask = cv2.inRange(hsv, lower_skin, upper_skin)
+    return float(np.mean(mask > 0))
 
 
 def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict]:
-    """Discards talking-head frames and duplicate slides; ranks true diagrams by visual structure."""
+    """Keeps real diagrams & auto-cropped split-screens while skipping talking heads and end-cards."""
     if not snapshots:
         return []
 
+    max_sec = max(int(s.get("seconds", 0)) for s in snapshots)
     scored_frames = []
     kept_grays = []
 
     for s in snapshots:
+        sec = int(s.get("seconds", 0))
+        # Skip intro cards (first 12s) and outro/sponsor end-cards (last 18s if video > 45s)
+        if sec < 12 or (max_sec > 45 and sec > max_sec - 18):
+            continue
+
         img_url = s.get("image", "")
         if "," not in img_url:
             continue
@@ -76,36 +81,46 @@ def filter_real_diagrams(snapshots: list[dict], transcript_entries) -> list[dict
             if frame is None:
                 continue
 
-            # 1. Reject presenter / talking-head shots
-            if is_presenter_frame(frame):
+            h, w = frame.shape[:2]
+            left_half = frame[:, : w // 2]
+            right_half = frame[:, w // 2 :]
+            left_skin = skin_ratio_of(left_half)
+            right_skin = skin_ratio_of(right_half)
+            total_skin = (left_skin + right_skin) / 2.0
+
+            # Case A: Split-screen (presenter on left, diagram/equations on right) -> auto-crop right half
+            if left_skin > 0.032 and right_skin < 0.015:
+                frame = right_half
+                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                img_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
+            # Case B: Reverse split-screen (presenter on right, diagram on left) -> auto-crop left half
+            elif right_skin > 0.032 and left_skin < 0.015:
+                frame = left_half
+                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                img_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
+            # Case C: Full-screen talking head -> reject
+            elif total_skin > 0.032:
                 continue
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            norm_gray = cv2.resize(gray, (320, 180))
 
-            # 2. Reject duplicate or near-identical slides
-            is_dup = False
-            for prev in kept_grays:
-                if np.mean(cv2.absdiff(gray, prev)) < 11.0:
-                    is_dup = True
-                    break
-            if is_dup:
+            # Reject duplicate or near-identical slides
+            if any(np.mean(cv2.absdiff(norm_gray, prev)) < 16.0 for prev in kept_grays):
                 continue
 
-            # 3. Measure crisp diagram lines & text structure (Canny edges + Laplacian sharpness)
             edges = cv2.Canny(gray, 80, 180)
             edge_density = float(np.mean(edges > 0))
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
-            if edge_density < 0.015 or edge_density > 0.26 or sharpness < 90:
+            if edge_density < 0.012 or edge_density > 0.28 or sharpness < 80:
                 continue
 
-            # Bonus score for clean uniform slide backgrounds (whiteboards, dark slides, vector diagrams)
             hist = cv2.calcHist([gray], [0], None, [32], [0, 256])
             bg_uniformity = float(np.max(hist) / gray.size)
             total_score = (edge_density * 100.0) + (bg_uniformity * 25.0)
 
-            kept_grays.append(gray)
-            sec = int(s.get("seconds", 0))
+            kept_grays.append(norm_gray)
 
             nearby_words = [
                 e.text.replace("\n", " ").strip()
