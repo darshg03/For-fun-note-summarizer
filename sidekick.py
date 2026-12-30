@@ -51,8 +51,49 @@ def get_transcript_entries(video_id: str):
         return []
 
 
+def format_notes_html(raw_md: str) -> str:
+    """Converts markdown headings, bold text, and bullets into clean, readable HTML."""
+    lines = raw_md.splitlines()
+    html_parts = []
+    in_list = False
+
+    for line in lines:
+        s = line.strip()
+        if not s:
+            if in_list:
+                html_parts.append("</ul>")
+                in_list = False
+            continue
+
+        # Escape HTML first, then apply clean bold formatting
+        esc = html_lib.escape(s)
+        esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
+
+        # Heading lines (### Title or **Standalone Title**)
+        if s.startswith("#") or (s.startswith("**") and s.endswith("**") and len(s) < 80):
+            if in_list:
+                html_parts.append("</ul>")
+                in_list = False
+            clean_h = re.sub(r"^#+\s*", "", esc).replace("<strong>", "").replace("</strong>", "")
+            html_parts.append(f"<h3>{clean_h}</h3>")
+        elif s.startswith(("- ", "* ", "• ")):
+            if not in_list:
+                html_parts.append("<ul>")
+                in_list = True
+            item = re.sub(r"^[-*•]\s+", "", esc)
+            html_parts.append(f"<li>{item}</li>")
+        else:
+            if in_list:
+                html_parts.append("</ul>")
+                in_list = False
+            html_parts.append(f"<p>{esc}</p>")
+
+    if in_list:
+        html_parts.append("</ul>")
+    return "\n".join(html_parts)
+
+
 def ocr_frame(bgr_img) -> str:
-    """Uses built-in macOS Vision OCR to read titles, labels, and formulas inside a diagram frame."""
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
     try:
         cv2.imwrite(tmp.name, bgr_img)
@@ -80,7 +121,6 @@ def ocr_frame(bgr_img) -> str:
 
 
 def explain_single_diagram(slide_text: str, spoken_context: str, ts: str, idx: int) -> tuple[str, str]:
-    """Generates both a clean 3-5 word diagram title and a 2-3 sentence explanation."""
     try:
         out = llm.create_chat_completion(
             messages=[
@@ -214,7 +254,6 @@ def filter_and_explain_diagrams(snapshots: list[dict], transcript_entries) -> li
 
 
 def answer_video_question(question: str) -> str:
-    """Answers follow-up questions using BOTH the video transcript/notes AND Llama 3.2's own knowledge."""
     global VIDEO_CHAT_HISTORY
     if question.strip().lower() == "__reset__":
         VIDEO_CHAT_HISTORY = []
@@ -224,10 +263,10 @@ def answer_video_question(question: str) -> str:
         f"You are Sidekick, a smart study tutor helping the user understand the YouTube video: \"{CURRENT_VIDEO['title']}\".\n"
         "HOW TO ANSWER:\n"
         "1. Combine information from the video transcript & notes below WITH your own general knowledge (physics, math, coding, science, history) to give complete, accurate answers.\n"
-        "2. Reference timestamps like [00:40] when pointing to something explained in the video, and expand with deeper examples or intuition when helpful.\n"
-        "3. Keep explanations clear, structured, and easy to follow.\n\n"
-        f"--- VIDEO NOTES ---\n{CURRENT_VIDEO['notes'][:3500]}\n\n"
-        f"--- VIDEO TRANSCRIPT ---\n{CURRENT_VIDEO['transcript'][:6500]}"
+        "2. Expand with clear intuition and concrete examples when helpful.\n"
+        "3. Keep explanations structured and easy to follow.\n\n"
+        f"--- STUDY NOTES ---\n{CURRENT_VIDEO['notes'][:3500]}\n\n"
+        f"--- VIDEO CONTENT ---\n{CURRENT_VIDEO['transcript'][:6500]}"
     )
 
     VIDEO_CHAT_HISTORY.append({"role": "user", "content": question})
@@ -247,9 +286,8 @@ def answer_video_question(question: str) -> str:
         return "Sorry, I hit a snag answering that—try asking again."
 
 
-def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams: list[dict]) -> str:
+def build_notes_page(video_title: str, watch_url: str, notes_html_body: str, diagrams: list[dict]) -> str:
     safe_title = html_lib.escape(video_title or "YouTube Study Notes")
-    safe_notes = html_lib.escape(notes_text)
     diag_blocks = []
     for d in diagrams:
         sec = int(d.get("seconds", 0))
@@ -276,12 +314,18 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
   <meta charset="utf-8" />
   <title>{safe_title} - Sidekick Notes</title>
   <style>
-    body {{ font-family: system-ui, -apple-system, sans-serif; background: #141416; color: #f4f4f5; max-width: 880px; margin: 32px auto 190px auto; padding: 0 20px; line-height: 1.6; }}
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #141416; color: #f4f4f5; max-width: 880px; margin: 32px auto 190px auto; padding: 0 20px; line-height: 1.65; }}
     .bar {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #27272a; padding-bottom: 14px; margin-bottom: 20px; }}
-    h1 {{ font-size: 20px; margin: 0; color: #e4e4e7; }}
-    h2 {{ font-size: 17px; margin-top: 28px; color: #d97757; }}
+    h1 {{ font-size: 20px; margin: 0; color: #f4f4f5; }}
+    h2 {{ font-size: 18px; margin-top: 30px; color: #d97757; }}
     .copy-btn {{ background: #27272a; color: #e4e4e7; border: 1px solid #3f3f46; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }}
-    .notes {{ background: #1c1c1f; border: 1px solid #2c2c30; border-radius: 14px; padding: 20px; white-space: pre-wrap; font-size: 14px; }}
+    .notes {{ background: #1c1c1f; border: 1px solid #2c2c30; border-radius: 14px; padding: 22px 26px; font-size: 14.5px; }}
+    .notes h3 {{ font-size: 16px; color: #a5b4fc; margin: 20px 0 8px 0; border-bottom: 1px solid #2c2c30; padding-bottom: 4px; }}
+    .notes h3:first-child {{ margin-top: 0; }}
+    .notes ul {{ margin: 6px 0 14px 0; padding-left: 20px; }}
+    .notes li {{ margin-bottom: 7px; color: #e4e4e7; }}
+    .notes p {{ margin: 8px 0; color: #d4d4d8; }}
+    .notes strong {{ color: #ffffff; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 18px; margin-top: 12px; }}
     .card {{ background: #1c1c1f; border: 1px solid #2c2c30; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
     .cap {{ font-size: 14px; font-weight: 700; color: #f4f4f5; }}
@@ -331,7 +375,7 @@ def build_notes_page(video_title: str, watch_url: str, notes_text: str, diagrams
     <h1>{safe_title}</h1>
     <button class="copy-btn" id="cp">Copy All Notes</button>
   </div>
-  <div class="notes" id="txt">{safe_notes}</div>
+  <div class="notes" id="txt">{notes_html_body}</div>
   {diags_html}
 
   <div class="dock-wrap">
@@ -421,37 +465,34 @@ def process_video(video_url: str, video_title: str, snapshots: list[dict]):
     if not entries:
         return False
 
-    lines, total = [], 0
-    for e in entries:
-        line = f"[{fmt_ts(e.start)}] {e.text.replace(chr(10), ' ').strip()}"
-        lines.append(line)
-        total += len(line)
-        if total >= 14000:
-            break
-    transcript = "\n".join(lines)
+    # Join transcript into clean flowing text WITHOUT [00:XX] timestamps so Llama synthesizes real notes
+    clean_transcript = " ".join(e.text.replace("\n", " ").strip() for e in entries)[:14000]
 
     sys_prompt = (
-        "You are an exhaustive study note extractor. Do NOT write a short summary.\n"
-        "Extract EVERY important fact, concept, formula, step, rule, and example from the transcript.\n"
-        "Organize cleanly by topic section with exact timestamps like [01:24] and clear bullet points."
+        "You are an expert student note-taker. Rewrite the spoken lecture below into clean, synthesized study notes.\n"
+        "STRICT RULES:\n"
+        "- NEVER quote the transcript word-for-word, NEVER include timestamps, and NEVER include video intros, greetings, sponsor mentions, or 'comment below' prompts.\n"
+        "- Synthesize the core ideas in your own clear, concise words.\n"
+        "- Organize using section headings (### Section Title) and concise bullet points (- **Key Term:** clear explanation).\n"
+        "- Highlight all formulas, rules, and worked numerical examples clearly."
     )
     out = llm.create_chat_completion(
         messages=[
             {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": f"Video: {video_title}\n\nTranscript:\n{transcript}"},
+            {"role": "user", "content": f"Video Topic: {video_title}\n\nSpoken Content:\n{clean_transcript}"},
         ],
-        temperature=0.2,
+        temperature=0.25,
         max_tokens=950,
     )
-    notes_text = out["choices"][0]["message"]["content"].strip()
+    raw_notes = out["choices"][0]["message"]["content"].strip()
+    notes_html_body = format_notes_html(raw_notes)
 
-    # Save full video context for the interactive follow-up chat dock
-    CURRENT_VIDEO = {"title": video_title, "transcript": transcript, "notes": notes_text}
+    CURRENT_VIDEO = {"title": video_title, "transcript": clean_transcript, "notes": raw_notes}
     VIDEO_CHAT_HISTORY = []
 
     explained_diagrams = filter_and_explain_diagrams(snapshots, entries)
     watch_url = urllib.parse.urlunparse(("https", "youtube.com", "/watch", "", f"v={vid_id}", ""))
-    LATEST_HTML = build_notes_page(video_title, watch_url, notes_text, explained_diagrams)
+    LATEST_HTML = build_notes_page(video_title, watch_url, notes_html_body, explained_diagrams)
 
     subprocess.Popen(["open", "-g", "-a", "Google Chrome", f"http://localhost:{PORT}/view"])
     return True
@@ -499,6 +540,6 @@ class SidekickHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-print(f"Sidekick Notes + Diagrams + Interactive Video Chat running on port {PORT}...")
+print(f"Sidekick Synthesized Notes + Diagrams + Interactive Chat running on port {PORT}...")
 with socketserver.TCPServer(("", PORT), SidekickHandler) as httpd:
     httpd.serve_forever()
